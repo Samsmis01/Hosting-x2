@@ -642,12 +642,12 @@
     /* 🤖 ==================== PANNEAU DE CHAT ==================== */
     #aiChatPanel {
       position: fixed;
-      bottom: 98px;
+      bottom: 160px;
       right: 24px;
       width: 340px;
       max-width: calc(100vw - 32px);
       height: 460px;
-      max-height: calc(100vh - 140px);
+      max-height: calc(100vh - 200px);
       background: #0f131a;
       border: 1px solid #1e2532;
       border-radius: 16px;
@@ -709,9 +709,77 @@
     #chatSendBtn:hover:not(:disabled) { box-shadow: 0 0 15px rgba(0, 200, 255, 0.5); transform: scale(1.05); }
     #chatSendBtn:disabled { opacity: 0.5; cursor: not-allowed; }
 
+    /* ⚠️ ==================== BOUTON "SIGNALER UN PROBLÈME" (juste au-dessus du robot IA) ==================== */
+    #reportBtn {
+      position: fixed;
+      bottom: 98px;
+      right: 30px;
+      width: 50px;
+      height: 50px;
+      z-index: 999;
+      cursor: pointer;
+      background: linear-gradient(135deg, #0f131a 0%, #1a2130 100%);
+      border: 2px solid #ffb020;
+      border-radius: 50%;
+      color: #ffb020;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      box-shadow: 0 0 18px rgba(255, 176, 32, 0.28), 0 6px 16px rgba(0, 0, 0, 0.45);
+      transition: transform 0.2s ease, box-shadow 0.2s ease;
+    }
+    #reportBtn:hover, #reportBtn:focus-visible {
+      transform: scale(1.08);
+      outline: none;
+      box-shadow: 0 0 28px rgba(255, 176, 32, 0.5), 0 6px 16px rgba(0, 0, 0, 0.45);
+    }
+    #reportBtn svg { width: 24px; height: 24px; }
+
+    /* Fenêtre de signalement */
+    #reportOverlay {
+      position: fixed; inset: 0; z-index: 1100;
+      background: rgba(5, 8, 14, 0.78);
+      display: none; align-items: center; justify-content: center; padding: 16px;
+    }
+    #reportOverlay.active { display: flex; animation: reportFade 0.2s ease; }
+    @keyframes reportFade { from { opacity: 0; } to { opacity: 1; } }
+    .report-modal {
+      width: 380px; max-width: 100%; max-height: 100%; overflow-y: auto;
+      background: #0f131a; border: 1px solid #1e2532; border-radius: 16px; padding: 18px;
+      box-shadow: 0 25px 60px rgba(0, 0, 0, 0.6), 0 0 40px rgba(255, 176, 32, 0.08);
+    }
+    .report-title { display: flex; align-items: center; gap: 8px; font-size: 1rem; font-weight: 700; color: #fff; }
+    .report-title svg { width: 20px; height: 20px; color: #ffb020; flex-shrink: 0; }
+    .report-sub { font-size: 0.8rem; color: #94a3b8; margin: 6px 0 14px; line-height: 1.4; }
+    .report-label {
+      display: block; font-size: 0.72rem; font-weight: 600; color: #94a3b8;
+      text-transform: uppercase; letter-spacing: 0.5px; margin-bottom: 6px;
+    }
+    .report-field {
+      width: 100%; background: #080a10; border: 1px solid #1e2532; border-radius: 10px;
+      color: #e2e8f0; padding: 10px 12px; font-size: 16px; outline: none; margin-bottom: 12px;
+      transition: border-color 0.2s ease, box-shadow 0.2s ease;
+    }
+    textarea.report-field { min-height: 110px; resize: vertical; }
+    .report-field:focus { border-color: #00c8ff; box-shadow: 0 0 0 2px rgba(0, 200, 255, 0.1); }
+    .report-hp { position: absolute; left: -9999px; width: 1px; height: 1px; overflow: hidden; opacity: 0; }
+    .report-status { min-height: 1.1em; font-size: 0.8rem; margin: 0 0 10px; line-height: 1.4; }
+    .report-status.error { color: #ff6b81; }
+    .report-status.ok { color: #00ff80; }
+    .report-actions { display: flex; gap: 10px; justify-content: flex-end; }
+    .report-btn {
+      padding: 10px 16px; border-radius: 10px; font-size: 0.85rem; font-weight: 600; cursor: pointer;
+      border: 1px solid #1e2532; background: transparent; color: #94a3b8; transition: all 0.2s ease;
+    }
+    .report-btn:hover { color: #fff; background: rgba(255, 255, 255, 0.06); }
+    .report-btn.primary { background: linear-gradient(135deg, #00c8ff, #4a90ff); color: #07131f; border-color: transparent; }
+    .report-btn.primary:hover:not(:disabled) { box-shadow: 0 0 15px rgba(0, 200, 255, 0.5); }
+    .report-btn:disabled { opacity: 0.55; cursor: not-allowed; }
+
     @media (max-width: 420px) {
-      #aiChatPanel { right: 12px; left: 12px; width: auto; bottom: 88px; height: 56vh; }
+      #aiChatPanel { right: 12px; left: 12px; width: auto; bottom: 152px; height: 56vh; }
       #aiRobotBtn { right: 16px; bottom: 16px; }
+      #reportBtn { right: 22px; bottom: 90px; }
     }
   </style>
 </head>
@@ -969,6 +1037,44 @@
     </div>
   </div>
 
+  <!-- ⚠️ ==================== BOUTON "SIGNALER UN PROBLÈME" + FENÊTRE ==================== -->
+  <button id="reportBtn" type="button" title="Signaler un problème" aria-label="Signaler un problème">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/>
+      <line x1="12" y1="9" x2="12" y2="13"/>
+      <line x1="12" y1="17" x2="12.01" y2="17"/>
+    </svg>
+  </button>
+
+  <div id="reportOverlay" role="dialog" aria-modal="true" aria-labelledby="reportTitle">
+    <form class="report-modal" id="reportForm" novalidate>
+      <div class="report-title" id="reportTitle">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/>
+          <line x1="12" y1="9" x2="12" y2="13"/>
+          <line x1="12" y1="17" x2="12.01" y2="17"/>
+        </svg>
+        Signaler un problème
+      </div>
+      <p class="report-sub">Décris ce qui ne marche pas : ton message est envoyé directement à notre équipe HEXTECH.</p>
+
+      <label class="report-label" for="reportMessage">Problème rencontré</label>
+      <textarea class="report-field" id="reportMessage" maxlength="1500" placeholder="Ex : le code de couplage ne s'affiche pas sur le serveur 2..." required></textarea>
+
+      <label class="report-label" for="reportContact">Ton contact (facultatif)</label>
+      <input class="report-field" id="reportContact" type="text" maxlength="120" placeholder="E-mail 📩" autocomplete="off">
+
+      <!-- Piège anti-robots : invisible pour un humain, ne pas remplir -->
+      <div class="report-hp" aria-hidden="true"><label>Ne pas remplir <input type="text" id="reportWebsite" tabindex="-1" autocomplete="off"></label></div>
+
+      <p class="report-status" id="reportStatus" role="status" aria-live="polite"></p>
+      <div class="report-actions">
+        <button type="button" class="report-btn" id="reportCancel">Annuler</button>
+        <button type="submit" class="report-btn primary" id="reportSend">Envoyer</button>
+      </div>
+    </form>
+  </div>
+
   <script>
     // ⚠️ Si le site et le serveur sont sur le même domaine, laisse vide.
     // Sinon, mets l'URL de ton serveur Render (ex: '')
@@ -976,7 +1082,7 @@
 
     // 🔢 VALEUR SIMULÉE pour le compteur "Utilisateurs liés" (en haut).
     // Les cartes des serveurs gardent les vrais chiffres (ex: 9).
-    const SIMULATED_USERS = 109;
+    const SIMULATED_USERS = 287;
 
     let currentPhone = null;
     let currentCode = null;
@@ -1592,6 +1698,104 @@
       });
     })();
     // 🤖 ==================== FIN ASSISTANT IA ====================
+
+    // ⚠️ ==================== SIGNALER UN PROBLÈME ====================
+    (function initReport() {
+      const btn = document.getElementById('reportBtn');
+      const overlay = document.getElementById('reportOverlay');
+      const form = document.getElementById('reportForm');
+      const msgEl = document.getElementById('reportMessage');
+      const contactEl = document.getElementById('reportContact');
+      const hpEl = document.getElementById('reportWebsite');
+      const statusEl = document.getElementById('reportStatus');
+      const cancelBtn = document.getElementById('reportCancel');
+      const sendBtn = document.getElementById('reportSend');
+
+      let sending = false;
+      let closeTimer = null;
+
+      function setStatus(text, kind) {
+        statusEl.textContent = text || '';
+        statusEl.className = 'report-status' + (kind ? ' ' + kind : '');
+      }
+      function openReport() {
+        clearTimeout(closeTimer);
+        setStatus('');
+        overlay.classList.add('active');
+        msgEl.focus();
+      }
+      function closeReport() {
+        if (sending) return;
+        clearTimeout(closeTimer);
+        overlay.classList.remove('active');
+        btn.focus();
+      }
+
+      btn.addEventListener('click', openReport);
+      cancelBtn.addEventListener('click', closeReport);
+      overlay.addEventListener('click', (e) => { if (e.target === overlay) closeReport(); });
+      document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape' && overlay.classList.contains('active')) closeReport();
+      });
+
+      form.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        if (sending) return;
+
+        const message = msgEl.value.trim();
+        if (message.length < 10) {
+          setStatus('Décris le problème en quelques mots (10 caractères minimum).', 'error');
+          msgEl.focus();
+          return;
+        }
+
+        sending = true;
+        sendBtn.disabled = true;
+        sendBtn.textContent = 'Envoi…';
+        setStatus('');
+
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 20000);
+        let ok = false;
+
+        try {
+          const res = await fetch(`${API_URL}/api/report`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            credentials: 'omit',
+            signal: controller.signal,
+            body: JSON.stringify({
+              message,
+              contact: contactEl.value.trim(),
+              website: hpEl.value,
+              page: location.href
+            })
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) throw new Error(data.error || 'Erreur serveur.');
+
+          ok = true;
+          msgEl.value = '';
+          contactEl.value = '';
+          setStatus('✅ Merci ! Ton signalement a bien été envoyé.', 'ok');
+        } catch (err) {
+          if (err.name === 'AbortError') {
+            setStatus('Le serveur met trop de temps à répondre. Réessaie dans un instant.', 'error');
+          } else if (err instanceof TypeError) {
+            setStatus('Connexion impossible. Vérifie ton internet puis réessaie.', 'error');
+          } else {
+            setStatus(err.message || 'Erreur, réessaie dans un instant.', 'error');
+          }
+        } finally {
+          clearTimeout(timer);
+          sending = false;
+          sendBtn.disabled = false;
+          sendBtn.textContent = 'Envoyer';
+          if (ok) closeTimer = setTimeout(closeReport, 2200);
+        }
+      });
+    })();
+    // ⚠️ ==================== FIN SIGNALEMENT ====================
 
     // ==================== DÉMARRAGE ====================
     // 1. Chargement initial
