@@ -689,13 +689,19 @@ app.post('/api/chat', limit('chat', 12, 60 * 1000), async (req, res) => {
 
 // 🆕 ==================== SIGNALEMENT DE PROBLÈME : ROUTE /api/report ====================
 // Le bouton "Signaler un problème" du site envoie ici ; le serveur transmet le signalement par email.
-// Deux modes d'envoi :
-//  1) SMTP (recommandé, le plus fiable) : définis SMTP_USER (ex: ton Gmail) et SMTP_PASS (mot de passe
-//     d'application Google) dans les variables d'environnement Render. Utilise le paquet "nodemailer".
-//  2) Sans configuration : relais FormSubmit (formsubmit.co). Au tout premier signalement, FormSubmit envoie
-//     un email d'activation à l'adresse de réception : il faut cliquer sur son lien une seule fois.
+// Trois modes d'envoi, essayés dans cet ordre :
+//  1) RESEND (recommandé sur Render) : API HTTPS (port 443, jamais bloqué). Définis RESEND_API_KEY
+//     dans les variables d'environnement Render. Avec l'expéditeur de test (onboarding@resend.dev),
+//     Resend n'envoie QU'À l'email du compte Resend : crée donc ton compte Resend avec
+//     chadackjersey@gmail.com (ou vérifie ton propre domaine et définis RESEND_FROM).
+//  2) SMTP : définis SMTP_USER et SMTP_PASS. ATTENTION : Render bloque les ports SMTP (25, 465, 587)
+//     sur les services gratuits, donc ce mode échoue en général sans plan payant.
+//  3) Sans configuration : relais FormSubmit (formsubmit.co). Au tout premier signalement, FormSubmit
+//     envoie un email d'activation à l'adresse de réception : il faut cliquer sur son lien une seule fois.
 // Chaque signalement est aussi écrit dans les logs Render, pour ne jamais en perdre un.
 const REPORT_EMAIL_TO = process.env.REPORT_EMAIL_TO || 'chadackjersey@gmail.com';
+const RESEND_API_KEY = process.env.RESEND_API_KEY || '';
+const RESEND_FROM = process.env.RESEND_FROM || 'HEXTECH Signalements <onboarding@resend.dev>';
 const SMTP_HOST = process.env.SMTP_HOST || 'smtp.gmail.com';
 const SMTP_PORT = parseInt(process.env.SMTP_PORT || '465', 10);
 const SMTP_USER = process.env.SMTP_USER || '';
@@ -704,7 +710,7 @@ const PUBLIC_URL = (process.env.PUBLIC_URL || 'https://hextechhost-tech.onrender
 
 let nodemailer = null;
 try { nodemailer = require('nodemailer'); }
-catch (e) { console.warn('⚠️ nodemailer non installé : les signalements passeront par le relais FormSubmit.'); }
+catch (e) { console.warn('⚠️ nodemailer non installé : le mode SMTP est indisponible.'); }
 
 // Texte sur une seule ligne (évite l'injection d'en-têtes dans les emails)
 const oneLine = (s, max) => String(s || '').replace(/[\r\n\t]+/g, ' ').replace(/\s{2,}/g, ' ').trim().slice(0, max);
@@ -724,7 +730,28 @@ async function sendReportEmail(r) {
     `Date : ${r.date}`
   ].join('\n');
 
-  // Mode 1 : SMTP
+  const validContact = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(r.contact);
+
+  // Mode 1 : Resend (API HTTPS, fonctionne sur Render gratuit)
+  if (RESEND_API_KEY) {
+    const payload = { from: RESEND_FROM, to: [REPORT_EMAIL_TO], subject, text };
+    if (validContact) payload.reply_to = r.contact;
+    const rs = await fetchWithTimeout('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: {
+        'Authorization': `Bearer ${RESEND_API_KEY}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify(payload)
+    }, 15000);
+    if (!rs.ok) {
+      const body = await rs.text().catch(() => '');
+      throw new Error(`Resend a refusé l'envoi (HTTP ${rs.status}) ${oneLine(body, 200)}`);
+    }
+    return 'resend';
+  }
+
+  // Mode 2 : SMTP
   if (nodemailer && SMTP_USER && SMTP_PASS) {
     const transporter = nodemailer.createTransport({
       host: SMTP_HOST,
@@ -736,12 +763,12 @@ async function sendReportEmail(r) {
       socketTimeout: 20000
     });
     const mail = { from: `"HEXTECH Signalements" <${SMTP_USER}>`, to: REPORT_EMAIL_TO, subject, text };
-    if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(r.contact)) mail.replyTo = r.contact;
+    if (validContact) mail.replyTo = r.contact;
     await transporter.sendMail(mail);
     return 'smtp';
   }
 
-  // Mode 2 : relais FormSubmit (aucune configuration)
+  // Mode 3 : relais FormSubmit (aucune configuration)
   const resp = await fetch(`https://formsubmit.co/ajax/${REPORT_EMAIL_TO}`, {
     method: 'POST',
     headers: {
@@ -804,7 +831,8 @@ app.post('/api/report', limit('report', 3, 10 * 60 * 1000), async (req, res) => 
       console.log(`✉️ Signalement envoyé par email (${via}).`);
       return res.json({ success: true });
     } catch (mailErr) {
-      console.error('❌ Envoi email du signalement impossible:', mailErr.message);
+      // Le message détaillé (cause réelle) reste dans les logs Render ; l'utilisateur voit un texte simple.
+      console.error('❌ Envoi email du signalement impossible:', mailErr.message, mailErr.code || '');
       return res.status(502).json({ error: "Le signalement n'a pas pu être envoyé. Réessaie dans quelques instants." });
     }
   } catch (e) {
@@ -1100,6 +1128,7 @@ app.listen(PORT, '0.0.0.0', () => {
   console.log(`🖥️ Serveurs : ${SERVER_IDS.length} (max ${MAX_USERS_PER_SERVER} utilisateurs chacun)`);
   console.log(`🔒 Données chiffrées : ${ENCRYPTION_KEY ? 'oui' : 'non (ENCRYPTION_KEY absente)'}`);
   console.log(`🤖 Chatbot IA : ${OPENROUTER_API_KEY ? 'activé (OpenRouter : ' + OPENROUTER_MODEL + ')' : GEMINI_API_KEY ? 'activé (Gemini : ' + GEMINI_MODEL + ')' : 'désactivé (OPENROUTER_API_KEY absente)'}`);
+  console.log(`✉️ Signalements : ${RESEND_API_KEY ? 'Resend' : (SMTP_USER && SMTP_PASS) ? 'SMTP' : 'FormSubmit (non fiable)'} → ${REPORT_EMAIL_TO}`);
   console.log('════════════════════════════════════════');
 });
 
