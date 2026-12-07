@@ -43,6 +43,19 @@ const PAIR_TIMEOUT = 90 * 1000;
 const ADMIN_PANEL_USERNAME = process.env.ADMIN_PANEL_USERNAME || '';
 const ADMIN_PANEL_PASSWORD = process.env.ADMIN_PANEL_PASSWORD || '';
 const ADMIN_SESSION_TTL = 12 * 60 * 60 * 1000; // 12h, glissant à chaque requête authentifiée
+const PUBLIC_URL = (process.env.PUBLIC_URL || 'https://hextechhost-tech.onrender.com').replace(/\/$/, '');
+
+// 🚨 ==================== ALERTES TELEGRAM (piège sur le panneau admin) ====================
+// TELEGRAM_BOT_TOKEN : token du bot Telegram qui envoie les alertes
+// TELEGRAM_ADMIN_IDS : ID Telegram (séparés par des virgules) qui reçoivent les alertes — personne d'autre
+// ADMIN_TRUSTED_IPS  : (optionnel) IP à ne jamais alerter ni bloquer (tes IP habituelles), séparées par des virgules
+const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN || '';
+const TELEGRAM_ADMIN_IDS = (process.env.TELEGRAM_ADMIN_IDS || '')
+  .split(',').map(s => s.trim()).filter(s => /^-?\d{5,20}$/.test(s));
+const ADMIN_TRUSTED_IPS = new Set((process.env.ADMIN_TRUSTED_IPS || '').split(',').map(s => s.trim()).filter(Boolean));
+if (!TELEGRAM_BOT_TOKEN || !TELEGRAM_ADMIN_IDS.length) {
+  console.warn('⚠️ TELEGRAM_BOT_TOKEN / TELEGRAM_ADMIN_IDS absents : aucune alerte Telegram pour le panneau admin.');
+}
 
 // 🆕 ==================== ASSISTANT IA (CHATBOT HEXTECH) ====================
 // Fournisseur principal : OpenRouter, avec EXACTEMENT le même appel que le script Python
@@ -190,6 +203,194 @@ app.use((req, res, next) => {
 });
 
 app.use(express.json({ limit: '20kb' }));
+
+// 🚨 ==================== PIÈGE : ALERTE TELEGRAM SUR LA PAGE ADMIN ====================
+// Chaque tentative de connexion au panneau admin (réussie ou non) envoie une alerte instantanée sur
+// Telegram, UNIQUEMENT aux ID de TELEGRAM_ADMIN_IDS : IP, pays, date/heure + 2 boutons.
+//   ✅ "C'est moi"    -> l'IP est de confiance : plus d'alerte pour elle (30 jours)
+//   🚫 "Bloquer l'IP" -> l'IP n'a plus accès à /admin ni à /api/admin (7 jours) : elle reçoit "Introuvable"
+// Ce sont de vrais boutons Telegram : le bot (index.js) reçoit le clic et appelle /api/security/decision (signature HMAC).
+// L'état (IP bloquées / de confiance) est écrit dans DATA_DIR ; sans disque persistant sur Render,
+// il est remis à zéro à chaque redéploiement.
+const net = require('net');
+const SECURITY_FILE = path.join(DATA_DIR, 'admin-security.json');
+const BLOCK_TTL = 7 * 24 * 60 * 60 * 1000;
+const TRUST_TTL = 30 * 24 * 60 * 60 * 1000;
+
+let secState = { blocked: {}, trusted: {} };
+try {
+  const raw = JSON.parse(fs.readFileSync(SECURITY_FILE, 'utf8'));
+  secState = { blocked: raw.blocked || {}, trusted: raw.trusted || {} };
+} catch (e) { /* premier démarrage : rien à charger */ }
+
+function saveSecurity() {
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
+    const tmp = SECURITY_FILE + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify(secState), { mode: 0o600 });
+    fs.renameSync(tmp, SECURITY_FILE);
+  } catch (e) {
+    console.error('❌ Erreur sauvegarde sécurité admin:', e.message);
+  }
+}
+
+// IP réelle du visiteur. ⚠️ X-Forwarded-For est falsifiable sur Render (le visiteur peut y écrire ce qu'il veut) :
+// on préfère donc l'en-tête posé par Cloudflare quand il est présent, et on retombe sur req.ip sinon.
+function clientIp(req) {
+  for (const h of ['cf-connecting-ip', 'true-client-ip']) {
+    const v = String(req.headers?.[h] || '').trim();
+    if (v && net.isIP(v)) return v;
+  }
+  return String(req.ip || '').replace(/^::ffff:/, '');
+}
+
+function activeEntry(map, ip, ttl) {
+  if (!Object.prototype.hasOwnProperty.call(map, ip)) return false;
+  if (Date.now() - map[ip].at > ttl) { delete map[ip]; return false; }
+  return true;
+}
+const isTrusted = (ip) => ADMIN_TRUSTED_IPS.has(ip) || activeEntry(secState.trusted, ip, TRUST_TTL);
+const isBlocked = (ip) => !ADMIN_TRUSTED_IPS.has(ip) && activeEntry(secState.blocked, ip, BLOCK_TTL);
+
+// Une IP bloquée ne voit plus le panneau : la page et l'API admin répondent "Introuvable"
+function blockedGuard(req, res, next) {
+  if (isBlocked(clientIp(req))) {
+    if (req.originalUrl.startsWith('/api')) return res.status(404).json({ error: 'Introuvable' });
+    return res.status(404).send('Introuvable');
+  }
+  next();
+}
+app.use(['/admin', '/arcaney.html', '/api/admin'], blockedGuard);
+
+// ---- Décisions envoyées par le bot Telegram (boutons natifs) ----
+// Le bot (index.js) reçoit le clic, puis appelle POST /api/security/decision avec une signature HMAC
+// calculée à partir du token du bot : personne d'autre ne peut déclencher une décision.
+const DECISION_MAX_AGE = 5 * 60 * 1000;
+const signDecision = (action, ip, ts) =>
+  crypto.createHmac('sha256', 'sec-decision:' + TELEGRAM_BOT_TOKEN).update(`${action}:${ip}:${ts}`).digest('hex');
+function verifyDecision(b) {
+  if (!TELEGRAM_BOT_TOKEN || !b || typeof b !== 'object') return null;
+  const { action, ip, ts, sig } = b;
+  if (action !== 'trust' && action !== 'block') return null;
+  if (typeof ip !== 'string' || !net.isIP(ip)) return null;
+  if (!Number.isFinite(ts) || Math.abs(Date.now() - ts) > DECISION_MAX_AGE) return null;
+  if (typeof sig !== 'string' || !/^[0-9a-f]{64}$/.test(sig)) return null;
+  if (!crypto.timingSafeEqual(Buffer.from(signDecision(action, ip, ts)), Buffer.from(sig))) return null;
+  return { action, ip };
+}
+function applyDecision(action, ip) {
+  if (action === 'trust') {
+    secState.trusted[ip] = { at: Date.now() };
+    delete secState.blocked[ip];
+    console.log(`✅ [SÉCURITÉ] IP ${ip} marquée "C'est moi"`);
+  } else {
+    if (ADMIN_TRUSTED_IPS.has(ip)) return false; // une IP de ADMIN_TRUSTED_IPS n'est jamais bloquée
+    secState.blocked[ip] = { at: Date.now() };
+    delete secState.trusted[ip];
+    console.log(`🚫 [SÉCURITÉ] IP ${ip} bloquée`);
+  }
+  saveSecurity();
+  return true;
+}
+
+const escHtml = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+// ---- Envoi Telegram ----
+async function telegramSendMessage(chatId, text, replyMarkup) {
+  const res = await fetchWithTimeout(`https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      chat_id: chatId,
+      text,
+      parse_mode: 'HTML',
+      disable_web_page_preview: true,
+      reply_markup: replyMarkup
+    })
+  }, 10000);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data.ok) throw new Error(`Telegram HTTP ${res.status} ${oneLine(data.description || '', 120)}`);
+}
+
+const ADMIN_ATTEMPT_OUTCOMES = {
+  failed: { icon: '❌', label: 'Identifiants incorrects' },
+  success: { icon: '✅', label: 'CONNEXION RÉUSSIE' },
+  unconfigured: { icon: '⚠️', label: 'Panneau non configuré (mot de passe absent ou trop court)' }
+};
+
+function formatKinshasa(date) {
+  try {
+    return new Intl.DateTimeFormat('fr-FR', {
+      timeZone: 'Africa/Kinshasa', day: '2-digit', month: '2-digit', year: 'numeric',
+      hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false
+    }).format(date);
+  } catch (e) { return date.toISOString(); }
+}
+
+async function sendAdminAlert(req, ip, outcome, attemptedUser) {
+  const o = ADMIN_ATTEMPT_OUTCOMES[outcome] || ADMIN_ATTEMPT_OUTCOMES.failed;
+
+  let country = null;
+  if (geoip) {
+    try { const g = geoip.lookup(ip); if (g && g.country) country = g.country; } catch (e) {}
+  }
+
+  const xff = oneLine(req.headers?.['x-forwarded-for'], 150);
+  const lines = [
+    '🚨 <b>Alerte : tentative de connexion à l\'administration</b>',
+    '',
+    `${o.icon} Résultat : <b>${escHtml(o.label)}</b>`,
+    `📡 IP : <code>${escHtml(ip)}</code>`,
+    `🌍 Pays : ${countryFlag(country)} ${escHtml(countryName(country))}`,
+    `🕒 Date : ${escHtml(formatKinshasa(new Date()))} (heure de Kinshasa)`
+  ];
+  if (attemptedUser) lines.push(`👤 Identifiant saisi : <code>${escHtml(oneLine(attemptedUser, 40))}</code>`);
+  lines.push(`📱 Appareil : ${escHtml(oneLine(req.headers?.['user-agent'], 110) || 'inconnu')}`);
+  if (xff) lines.push(`🔗 X-Forwarded-For : <code>${escHtml(xff)}</code>`);
+  if (outcome === 'success') {
+    lines.push('', '⚠️ Si ce n\'est pas toi : bloque l\'IP ET change ADMIN_PANEL_PASSWORD sur Render.');
+  }
+
+  const replyMarkup = {
+    inline_keyboard: [[
+      { text: '✅ C\'est moi', callback_data: `sec:trust:${ip}` },
+      { text: '🚫 Bloquer l\'IP', callback_data: `sec:block:${ip}` }
+    ]]
+  };
+
+  const results = await Promise.allSettled(
+    TELEGRAM_ADMIN_IDS.map((id) => telegramSendMessage(id, lines.join('\n'), replyMarkup))
+  );
+  results.forEach((r) => {
+    if (r.status === 'rejected') console.error('❌ Alerte Telegram non envoyée:', r.reason && r.reason.message);
+  });
+}
+
+// Appelée à chaque tentative de connexion admin. Ne bloque jamais la réponse : tout se passe en arrière-plan.
+function notifyAdminAttempt(req, outcome, attemptedUser) {
+  try {
+    if (!TELEGRAM_BOT_TOKEN || !TELEGRAM_ADMIN_IDS.length) return;
+    const ip = clientIp(req);
+    if (isTrusted(ip)) return; // "C'est moi" : on ne dérange plus
+    // Anti-flood : 1 alerte / IP / type de résultat / 5 min, et 20 alertes / heure au total
+    if (rateLimited('tg-alert', ip + ':' + outcome, 1, 5 * 60 * 1000)) return;
+    if (rateLimited('tg-alert-global', 'all', 20, 60 * 60 * 1000)) return;
+    console.log(`🚨 Alerte Telegram (${outcome}) pour l'IP ${ip}`);
+    sendAdminAlert(req, ip, outcome, typeof attemptedUser === 'string' ? attemptedUser : '')
+      .catch((e) => console.error('❌ Alerte Telegram:', e.message));
+  } catch (e) {
+    console.error('❌ notifyAdminAttempt:', e.message);
+  }
+}
+
+// ---- Route appelée par le bot Telegram quand tu appuies sur un bouton ----
+app.post('/api/security/decision', limit('sec-decision', 20, 60 * 1000), (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const d = verifyDecision(req.body);
+  if (!d) return res.status(401).json({ error: 'Non autorisé' });
+  if (!applyDecision(d.action, d.ip)) return res.status(409).json({ error: 'Cette IP est protégée (ADMIN_TRUSTED_IPS).' });
+  res.json({ success: true, action: d.action, ip: d.ip });
+});
 
 // ==================== BASE DE DONNÉES SIMPLE (chiffrée si ENCRYPTION_KEY) ====================
 function encryptData(text) {
@@ -689,28 +890,21 @@ app.post('/api/chat', limit('chat', 12, 60 * 1000), async (req, res) => {
 
 // 🆕 ==================== SIGNALEMENT DE PROBLÈME : ROUTE /api/report ====================
 // Le bouton "Signaler un problème" du site envoie ici ; le serveur transmet le signalement par email.
-// Trois modes d'envoi, essayés dans cet ordre :
-//  1) RESEND (recommandé sur Render) : API HTTPS (port 443, jamais bloqué). Définis RESEND_API_KEY
-//     dans les variables d'environnement Render. Avec l'expéditeur de test (onboarding@resend.dev),
-//     Resend n'envoie QU'À l'email du compte Resend : crée donc ton compte Resend avec
-//     chadackjersey@gmail.com (ou vérifie ton propre domaine et définis RESEND_FROM).
-//  2) SMTP : définis SMTP_USER et SMTP_PASS. ATTENTION : Render bloque les ports SMTP (25, 465, 587)
-//     sur les services gratuits, donc ce mode échoue en général sans plan payant.
-//  3) Sans configuration : relais FormSubmit (formsubmit.co). Au tout premier signalement, FormSubmit
-//     envoie un email d'activation à l'adresse de réception : il faut cliquer sur son lien une seule fois.
+// Deux modes d'envoi :
+//  1) SMTP (recommandé, le plus fiable) : définis SMTP_USER (ex: ton Gmail) et SMTP_PASS (mot de passe
+//     d'application Google) dans les variables d'environnement Render. Utilise le paquet "nodemailer".
+//  2) Sans configuration : relais FormSubmit (formsubmit.co). Au tout premier signalement, FormSubmit envoie
+//     un email d'activation à l'adresse de réception : il faut cliquer sur son lien une seule fois.
 // Chaque signalement est aussi écrit dans les logs Render, pour ne jamais en perdre un.
 const REPORT_EMAIL_TO = process.env.REPORT_EMAIL_TO || 'chadackjersey@gmail.com';
-const RESEND_API_KEY = process.env.RESEND_API_KEY || '';
-const RESEND_FROM = process.env.RESEND_FROM || 'HEXTECH Signalements <onboarding@resend.dev>';
 const SMTP_HOST = process.env.SMTP_HOST || 'smtp.gmail.com';
 const SMTP_PORT = parseInt(process.env.SMTP_PORT || '465', 10);
 const SMTP_USER = process.env.SMTP_USER || '';
 const SMTP_PASS = process.env.SMTP_PASS || '';
-const PUBLIC_URL = (process.env.PUBLIC_URL || 'https://hextechhost-tech.onrender.com').replace(/\/$/, '');
 
 let nodemailer = null;
 try { nodemailer = require('nodemailer'); }
-catch (e) { console.warn('⚠️ nodemailer non installé : le mode SMTP est indisponible.'); }
+catch (e) { console.warn('⚠️ nodemailer non installé : les signalements passeront par le relais FormSubmit.'); }
 
 // Texte sur une seule ligne (évite l'injection d'en-têtes dans les emails)
 const oneLine = (s, max) => String(s || '').replace(/[\r\n\t]+/g, ' ').replace(/\s{2,}/g, ' ').trim().slice(0, max);
@@ -730,28 +924,7 @@ async function sendReportEmail(r) {
     `Date : ${r.date}`
   ].join('\n');
 
-  const validContact = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(r.contact);
-
-  // Mode 1 : Resend (API HTTPS, fonctionne sur Render gratuit)
-  if (RESEND_API_KEY) {
-    const payload = { from: RESEND_FROM, to: [REPORT_EMAIL_TO], subject, text };
-    if (validContact) payload.reply_to = r.contact;
-    const rs = await fetchWithTimeout('https://api.resend.com/emails', {
-      method: 'POST',
-      headers: {
-        'Authorization': `Bearer ${RESEND_API_KEY}`,
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify(payload)
-    }, 15000);
-    if (!rs.ok) {
-      const body = await rs.text().catch(() => '');
-      throw new Error(`Resend a refusé l'envoi (HTTP ${rs.status}) ${oneLine(body, 200)}`);
-    }
-    return 'resend';
-  }
-
-  // Mode 2 : SMTP
+  // Mode 1 : SMTP
   if (nodemailer && SMTP_USER && SMTP_PASS) {
     const transporter = nodemailer.createTransport({
       host: SMTP_HOST,
@@ -763,12 +936,12 @@ async function sendReportEmail(r) {
       socketTimeout: 20000
     });
     const mail = { from: `"HEXTECH Signalements" <${SMTP_USER}>`, to: REPORT_EMAIL_TO, subject, text };
-    if (validContact) mail.replyTo = r.contact;
+    if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(r.contact)) mail.replyTo = r.contact;
     await transporter.sendMail(mail);
     return 'smtp';
   }
 
-  // Mode 3 : relais FormSubmit (aucune configuration)
+  // Mode 2 : relais FormSubmit (aucune configuration)
   const resp = await fetch(`https://formsubmit.co/ajax/${REPORT_EMAIL_TO}`, {
     method: 'POST',
     headers: {
@@ -831,8 +1004,7 @@ app.post('/api/report', limit('report', 3, 10 * 60 * 1000), async (req, res) => 
       console.log(`✉️ Signalement envoyé par email (${via}).`);
       return res.json({ success: true });
     } catch (mailErr) {
-      // Le message détaillé (cause réelle) reste dans les logs Render ; l'utilisateur voit un texte simple.
-      console.error('❌ Envoi email du signalement impossible:', mailErr.message, mailErr.code || '');
+      console.error('❌ Envoi email du signalement impossible:', mailErr.message);
       return res.status(502).json({ error: "Le signalement n'a pas pu être envoyé. Réessaie dans quelques instants." });
     }
   } catch (e) {
@@ -849,6 +1021,7 @@ app.post('/api/admin/login', limit('admin-login', 10, 10 * 60 * 1000), (req, res
   if (authLocked(ip)) return res.status(429).json({ error: 'Trop de tentatives, réessayez plus tard' });
 
   if (!ADMIN_PANEL_PASSWORD || ADMIN_PANEL_PASSWORD.length < 12) {
+    notifyAdminAttempt(req, 'unconfigured', req.body && req.body.username); // 🚨 alerte Telegram
     return res.status(503).json({ error: 'Panneau admin non configuré côté serveur (ADMIN_PANEL_PASSWORD manquante).' });
   }
 
@@ -859,11 +1032,13 @@ app.post('/api/admin/login', limit('admin-login', 10, 10 * 60 * 1000), (req, res
   if (!okUser || !okPass) {
     authFail(ip);
     console.log(`⚠️ Connexion admin refusée depuis ${ip}`);
+    notifyAdminAttempt(req, 'failed', username); // 🚨 alerte Telegram
     return res.status(401).json({ error: 'Identifiant ou mot de passe incorrect' });
   }
 
   const token = createAdminSession();
   console.log(`🔑 Connexion admin réussie depuis ${ip}`);
+  notifyAdminAttempt(req, 'success', username); // 🚨 alerte Telegram
   res.json({ success: true, token, expiresIn: ADMIN_SESSION_TTL });
 });
 
@@ -1128,7 +1303,6 @@ app.listen(PORT, '0.0.0.0', () => {
   console.log(`🖥️ Serveurs : ${SERVER_IDS.length} (max ${MAX_USERS_PER_SERVER} utilisateurs chacun)`);
   console.log(`🔒 Données chiffrées : ${ENCRYPTION_KEY ? 'oui' : 'non (ENCRYPTION_KEY absente)'}`);
   console.log(`🤖 Chatbot IA : ${OPENROUTER_API_KEY ? 'activé (OpenRouter : ' + OPENROUTER_MODEL + ')' : GEMINI_API_KEY ? 'activé (Gemini : ' + GEMINI_MODEL + ')' : 'désactivé (OPENROUTER_API_KEY absente)'}`);
-  console.log(`✉️ Signalements : ${RESEND_API_KEY ? 'Resend' : (SMTP_USER && SMTP_PASS) ? 'SMTP' : 'FormSubmit (non fiable)'} → ${REPORT_EMAIL_TO}`);
   console.log('════════════════════════════════════════');
 });
 
