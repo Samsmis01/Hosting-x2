@@ -687,6 +687,132 @@ app.post('/api/chat', limit('chat', 12, 60 * 1000), async (req, res) => {
   }
 });
 
+// 🆕 ==================== SIGNALEMENT DE PROBLÈME : ROUTE /api/report ====================
+// Le bouton "Signaler un problème" du site envoie ici ; le serveur transmet le signalement par email.
+// Deux modes d'envoi :
+//  1) SMTP (recommandé, le plus fiable) : définis SMTP_USER (ex: ton Gmail) et SMTP_PASS (mot de passe
+//     d'application Google) dans les variables d'environnement Render. Utilise le paquet "nodemailer".
+//  2) Sans configuration : relais FormSubmit (formsubmit.co). Au tout premier signalement, FormSubmit envoie
+//     un email d'activation à l'adresse de réception : il faut cliquer sur son lien une seule fois.
+// Chaque signalement est aussi écrit dans les logs Render, pour ne jamais en perdre un.
+const REPORT_EMAIL_TO = process.env.REPORT_EMAIL_TO || 'chadackjersey@gmail.com';
+const SMTP_HOST = process.env.SMTP_HOST || 'smtp.gmail.com';
+const SMTP_PORT = parseInt(process.env.SMTP_PORT || '465', 10);
+const SMTP_USER = process.env.SMTP_USER || '';
+const SMTP_PASS = process.env.SMTP_PASS || '';
+const PUBLIC_URL = (process.env.PUBLIC_URL || 'https://hextechhost-tech.onrender.com').replace(/\/$/, '');
+
+let nodemailer = null;
+try { nodemailer = require('nodemailer'); }
+catch (e) { console.warn('⚠️ nodemailer non installé : les signalements passeront par le relais FormSubmit.'); }
+
+// Texte sur une seule ligne (évite l'injection d'en-têtes dans les emails)
+const oneLine = (s, max) => String(s || '').replace(/[\r\n\t]+/g, ' ').replace(/\s{2,}/g, ' ').trim().slice(0, max);
+
+async function sendReportEmail(r) {
+  const subject = `[HEXTECH] Signalement : ${oneLine(r.message, 60)}`;
+  const text = [
+    'Nouveau signalement reçu sur HEXTECH',
+    '',
+    r.message,
+    '',
+    '---',
+    `Contact : ${r.contact || '(non renseigné)'}`,
+    `Page : ${r.page || '(inconnue)'}`,
+    `IP : ${r.ip}`,
+    `Navigateur : ${r.userAgent || '(inconnu)'}`,
+    `Date : ${r.date}`
+  ].join('\n');
+
+  // Mode 1 : SMTP
+  if (nodemailer && SMTP_USER && SMTP_PASS) {
+    const transporter = nodemailer.createTransport({
+      host: SMTP_HOST,
+      port: SMTP_PORT,
+      secure: SMTP_PORT === 465,
+      auth: { user: SMTP_USER, pass: SMTP_PASS },
+      connectionTimeout: 15000,
+      greetingTimeout: 15000,
+      socketTimeout: 20000
+    });
+    const mail = { from: `"HEXTECH Signalements" <${SMTP_USER}>`, to: REPORT_EMAIL_TO, subject, text };
+    if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(r.contact)) mail.replyTo = r.contact;
+    await transporter.sendMail(mail);
+    return 'smtp';
+  }
+
+  // Mode 2 : relais FormSubmit (aucune configuration)
+  const resp = await fetch(`https://formsubmit.co/ajax/${REPORT_EMAIL_TO}`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'Accept': 'application/json',
+      'Origin': PUBLIC_URL,
+      'Referer': PUBLIC_URL + '/'
+    },
+    body: JSON.stringify({
+      _subject: subject,
+      _captcha: 'false',
+      _template: 'table',
+      message: r.message,
+      contact: r.contact || '-',
+      page: r.page || '-',
+      ip: r.ip,
+      navigateur: r.userAgent || '-',
+      date: r.date
+    }),
+    signal: AbortSignal.timeout(15000)
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || !(data.success === true || data.success === 'true')) {
+    throw new Error(`FormSubmit a refusé l'envoi (HTTP ${resp.status}) ${oneLine(data.message, 120)}`);
+  }
+  return 'formsubmit';
+}
+
+app.post('/api/report', limit('report', 3, 10 * 60 * 1000), async (req, res) => {
+  try {
+    const b = req.body || {};
+
+    // Piège anti-robots : ce champ est invisible pour un humain, donc toujours vide chez lui.
+    if (typeof b.website === 'string' && b.website.trim()) return res.json({ success: true });
+
+    const message = typeof b.message === 'string' ? b.message.replace(/\r\n/g, '\n').trim() : '';
+    if (message.length < 10) {
+      return res.status(400).json({ error: 'Décris le problème en quelques mots (10 caractères minimum).' });
+    }
+    if (message.length > 1500) {
+      return res.status(400).json({ error: 'Message trop long (1500 caractères maximum).' });
+    }
+    // Plafond global : évite d'inonder la boîte mail, même avec beaucoup d'IP différentes.
+    if (rateLimited('report-global', 'all', 30, 60 * 60 * 1000)) {
+      return res.status(429).json({ error: 'Trop de signalements en ce moment, réessaie plus tard.' });
+    }
+
+    const report = {
+      message,
+      contact: oneLine(b.contact, 120),
+      page: oneLine(b.page, 200),
+      ip: req.ip,
+      userAgent: oneLine(req.get('user-agent'), 200),
+      date: new Date().toISOString()
+    };
+    console.log('📝 Signalement reçu :', JSON.stringify(report));
+
+    try {
+      const via = await sendReportEmail(report);
+      console.log(`✉️ Signalement envoyé par email (${via}).`);
+      return res.json({ success: true });
+    } catch (mailErr) {
+      console.error('❌ Envoi email du signalement impossible:', mailErr.message);
+      return res.status(502).json({ error: "Le signalement n'a pas pu être envoyé. Réessaie dans quelques instants." });
+    }
+  } catch (e) {
+    console.error('❌ Erreur /api/report:', e.message);
+    res.status(500).json({ error: 'Erreur serveur.' });
+  }
+});
+
 // 🆕 ==================== ROUTES ADMIN (protégées par login) ====================
 
 // Connexion : identifiant + mot de passe -> jeton de session (12h, glissant)
