@@ -1056,21 +1056,19 @@
         </svg>
         Signaler un problème
       </div>
-      <p class="report-sub">Décris ce qui ne marche pas : ton message est envoyé directement à notre équipe HEXTECH.</p>
+      <p class="report-sub">Décris ce qui ne marche pas : ton application mail s'ouvre avec le message déjà prêt, il te reste à appuyer sur Envoyer.</p>
 
       <label class="report-label" for="reportMessage">Problème rencontré</label>
-      <textarea class="report-field" id="reportMessage" maxlength="1500" placeholder="Ex : le code de couplage ne s'affiche pas sur le serveur 2..." required></textarea>
+      <textarea class="report-field" id="reportMessage" maxlength="600" placeholder="Ex : le code de couplage ne s'affiche pas sur le serveur 2..." required></textarea>
 
       <label class="report-label" for="reportContact">Ton contact (facultatif)</label>
       <input class="report-field" id="reportContact" type="text" maxlength="120" placeholder="E-mail 📩" autocomplete="off">
 
-      <!-- Piège anti-robots : invisible pour un humain, ne pas remplir -->
-      <div class="report-hp" aria-hidden="true"><label>Ne pas remplir <input type="text" id="reportWebsite" tabindex="-1" autocomplete="off"></label></div>
-
       <p class="report-status" id="reportStatus" role="status" aria-live="polite"></p>
       <div class="report-actions">
-        <button type="button" class="report-btn" id="reportCancel">Annuler</button>
-        <button type="submit" class="report-btn primary" id="reportSend">Envoyer</button>
+        <button type="button" class="report-btn" id="reportCancel">Fermer</button>
+        <button type="button" class="report-btn" id="reportCopy" hidden>Copier le message</button>
+        <button type="submit" class="report-btn primary" id="reportSend">Ouvrir mon e-mail</button>
       </div>
     </form>
   </div>
@@ -1701,32 +1699,31 @@
 
     // ⚠️ ==================== SIGNALER UN PROBLÈME ====================
     (function initReport() {
+      // Adresse qui reçoit les signalements : le visiteur envoie lui-même le mail depuis son application.
+      const REPORT_EMAIL = 'chadackjersey@gmail.com';
+
       const btn = document.getElementById('reportBtn');
       const overlay = document.getElementById('reportOverlay');
       const form = document.getElementById('reportForm');
       const msgEl = document.getElementById('reportMessage');
       const contactEl = document.getElementById('reportContact');
-      const hpEl = document.getElementById('reportWebsite');
       const statusEl = document.getElementById('reportStatus');
       const cancelBtn = document.getElementById('reportCancel');
-      const sendBtn = document.getElementById('reportSend');
+      const copyBtn = document.getElementById('reportCopy');
 
-      let sending = false;
-      let closeTimer = null;
+      let lastDraft = '';
 
       function setStatus(text, kind) {
         statusEl.textContent = text || '';
         statusEl.className = 'report-status' + (kind ? ' ' + kind : '');
       }
       function openReport() {
-        clearTimeout(closeTimer);
         setStatus('');
+        copyBtn.hidden = true;
         overlay.classList.add('active');
         msgEl.focus();
       }
       function closeReport() {
-        if (sending) return;
-        clearTimeout(closeTimer);
         overlay.classList.remove('active');
         btn.focus();
       }
@@ -1738,9 +1735,19 @@
         if (e.key === 'Escape' && overlay.classList.contains('active')) closeReport();
       });
 
-      form.addEventListener('submit', async (e) => {
+      // Construit le mail (objet + corps) puis l'adresse mailto: complète
+      function buildMail(message, contact, withDevice) {
+        const subject = '[HEXTECH] Signalement : ' + message.replace(/\s+/g, ' ').slice(0, 60);
+        const lines = [message, '', '---', 'Contact : ' + (contact || '(non renseigné)'), 'Page : ' + location.href];
+        if (withDevice) lines.push('Appareil : ' + String(navigator.userAgent || '').slice(0, 120));
+        lines.push('Date : ' + new Date().toLocaleString('fr-FR'));
+        const body = lines.join('\r\n');
+        const url = 'mailto:' + REPORT_EMAIL + '?subject=' + encodeURIComponent(subject) + '&body=' + encodeURIComponent(body);
+        return { subject, body, url };
+      }
+
+      form.addEventListener('submit', (e) => {
         e.preventDefault();
-        if (sending) return;
 
         const message = msgEl.value.trim();
         if (message.length < 10) {
@@ -1749,49 +1756,38 @@
           return;
         }
 
-        sending = true;
-        sendBtn.disabled = true;
-        sendBtn.textContent = 'Envoi…';
-        setStatus('');
+        const contact = contactEl.value.trim();
+        // Certaines applications mail refusent les liens trop longs (≈ 2000 caractères) : on raccourcit si besoin
+        const MAX_URL = 1900;
+        let text = message, shortened = false;
+        let mail = buildMail(text, contact, true);
+        if (mail.url.length > MAX_URL) mail = buildMail(text, contact, false);
+        while (mail.url.length > MAX_URL && text.length > 40) {
+          text = text.slice(0, Math.max(40, text.length - 40)).trimEnd() + '…';
+          shortened = true;
+          mail = buildMail(text, contact, false);
+        }
+        // Le texte complet reste disponible via « Copier le message »
+        const full = buildMail(message, contact, true);
+        lastDraft = 'À : ' + REPORT_EMAIL + '\nObjet : ' + full.subject + '\n\n' + full.body.replace(/\r\n/g, '\n');
 
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 20000);
-        let ok = false;
+        copyBtn.hidden = false;
+        setStatus(
+          "📧 Ton application mail s'ouvre avec le message prêt : appuie sur Envoyer dedans." +
+          (shortened ? ' Ton message était long, il a été raccourci : utilise « Copier le message » pour le texte complet.' : '') +
+          " Rien ne s'ouvre ? Utilise « Copier le message » et écris à " + REPORT_EMAIL + '.', 'ok');
+        window.location.href = mail.url;
+      });
 
+      copyBtn.addEventListener('click', async () => {
         try {
-          const res = await fetch(`${API_URL}/api/report`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            credentials: 'omit',
-            signal: controller.signal,
-            body: JSON.stringify({
-              message,
-              contact: contactEl.value.trim(),
-              website: hpEl.value,
-              page: location.href
-            })
-          });
-          const data = await res.json().catch(() => ({}));
-          if (!res.ok) throw new Error(data.error || 'Erreur serveur.');
-
-          ok = true;
-          msgEl.value = '';
-          contactEl.value = '';
-          setStatus('✅ Merci ! Ton signalement a bien été envoyé.', 'ok');
+          await navigator.clipboard.writeText(lastDraft);
+          setStatus('✅ Message copié. Colle-le dans un mail adressé à ' + REPORT_EMAIL + '.', 'ok');
         } catch (err) {
-          if (err.name === 'AbortError') {
-            setStatus('Le serveur met trop de temps à répondre. Réessaie dans un instant.', 'error');
-          } else if (err instanceof TypeError) {
-            setStatus('Connexion impossible. Vérifie ton internet puis réessaie.', 'error');
-          } else {
-            setStatus(err.message || 'Erreur, réessaie dans un instant.', 'error');
-          }
-        } finally {
-          clearTimeout(timer);
-          sending = false;
-          sendBtn.disabled = false;
-          sendBtn.textContent = 'Envoyer';
-          if (ok) closeTimer = setTimeout(closeReport, 2200);
+          // Copie automatique refusée : on affiche le texte pour que le visiteur le copie à la main
+          msgEl.value = lastDraft;
+          msgEl.focus(); msgEl.select();
+          setStatus('Copie le texte ci-dessus et envoie-le à ' + REPORT_EMAIL + '.', 'error');
         }
       });
     })();
